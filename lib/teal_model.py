@@ -9,6 +9,7 @@ from networkx.readwrite import json_graph
 import torch
 import torch.nn as nn
 import torch.optim as optim
+import torch.distributed as dist
 from torch.utils.data import DataLoader
 
 from .teal_actor import TealActor
@@ -17,7 +18,7 @@ from .utils import print_
 
 
 class Teal():
-    def __init__(self, teal_env, teal_actor, lr, early_stop):
+    def __init__(self, teal_env, teal_actor, lr, early_stop, rank=0, world_size=1):
         """Initialize Teal model.
 
         Args:
@@ -25,10 +26,15 @@ class Teal():
             num_layer: number of flowGNN layers
             lr: learning rate
             early_stop: whether to early stop
+            rank: process rank for distributed training
+            world_size: total number of processes
         """
 
         self.env = teal_env
         self.actor = teal_actor
+        self.rank = rank
+        self.world_size = world_size
+        self.is_distributed = world_size > 1
 
         # init optimizer
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=lr)
@@ -37,6 +43,13 @@ class Teal():
         self.early_stop = early_stop
         if self.early_stop:
             self.val_reward = []
+
+    @property
+    def actor_module(self):
+        """Return the underlying actor module (handles DDP wrapping)."""
+        if self.is_distributed:
+            return self.actor.module
+        return self.actor
 
     def train(self, num_epoch, batch_size, num_sample):
         """Train Teal model.
@@ -51,20 +64,41 @@ class Teal():
 
             self.env.reset('train')
 
-            ids = range(self.env.idx_start, self.env.idx_stop)
-            loop_obj = tqdm(
-                [ids[i:i+batch_size] for i in range(0, len(ids), batch_size)],
-                desc=f"Training epoch {epoch}/{num_epoch}: ")
+            # Get all training indices
+            all_ids = list(range(self.env.idx_start, self.env.idx_stop))
+
+            # Partition data across GPUs for distributed training
+            if self.is_distributed:
+                # Each rank gets a subset of the data
+                ids_per_rank = len(all_ids) // self.world_size
+                start_idx = self.rank * ids_per_rank
+                end_idx = start_idx + ids_per_rank if self.rank < self.world_size - 1 else len(all_ids)
+                ids = all_ids[start_idx:end_idx]
+            else:
+                ids = all_ids
+
+            # Only show progress bar on rank 0
+            batches = [ids[i:i+batch_size] for i in range(0, len(ids), batch_size)]
+            if self.rank == 0:
+                loop_obj = tqdm(
+                    batches,
+                    desc=f"Training epoch {epoch}/{num_epoch}: ")
+            else:
+                loop_obj = batches
 
             for idx in loop_obj:
                 loss = 0
-                for _ in idx:
+                for sample_idx in idx:
                     torch.cuda.empty_cache()
+
+                    # Set environment index for this sample
+                    self.env.idx = sample_idx
+                    self.env.obs = self.env._read_obs()
 
                     # get observation
                     obs = self.env.get_obs()
-                    # get action
-                    raw_action, log_probability = self.actor.evaluate(obs)
+                    # get action (use actor_module to handle DDP wrapping)
+                    raw_action, log_probability = self.actor_module.evaluate(obs)
                     # get reward
                     reward, info = self.env.step(
                         raw_action, num_sample=num_sample)
@@ -72,17 +106,25 @@ class Teal():
 
                 self.actor_optimizer.zero_grad()
                 loss.backward()
-                self.actor_optimizer.step()
-                # break
 
-            # early stop
-            if self.early_stop:
+                # DDP automatically synchronizes gradients during backward
+                self.actor_optimizer.step()
+
+            # Synchronize after each epoch in distributed mode
+            if self.is_distributed:
+                dist.barrier()
+
+            # early stop (only check on rank 0)
+            if self.early_stop and self.rank == 0:
                 self.val()
                 if len(self.val_reward) > 20 and abs(
                         sum(self.val_reward[-20:-10])/10
                         - sum(self.val_reward[-10:])/10) < 0.0001:
                     break
-        self.actor.save_model()
+
+        # Save model only on rank 0
+        if self.rank == 0:
+            self.actor_module.save_model()
 
     def val(self):
         """Validating Teal model."""
@@ -97,7 +139,7 @@ class Teal():
             problem_dict = self.env.render()
             obs = self.env.get_obs()
             # get action
-            raw_action = self.actor.act(obs)
+            raw_action = self.actor_module.act(obs)
             # get reward
             reward, info = self.env.step(raw_action)
             # show satisfied demand instead of total flow
@@ -134,7 +176,7 @@ class Teal():
                 obs = self.env.get_obs()
                 # get action
                 start_time = time.time()
-                raw_action = self.actor.act(obs)
+                raw_action = self.actor_module.act(obs)
                 runtime = time.time() - start_time
                 # get reward
                 reward, info = self.env.step(

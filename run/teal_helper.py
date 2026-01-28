@@ -111,6 +111,17 @@ def get_args_and_problems(formatted_fname_template, additional_args=[]):
         '--model-save', type=bool, default=False,
         help='whether to save model')
 
+    # Distributed training arguments
+    parser.add_argument(
+        '--distributed', action='store_true', default=False,
+        help='enable distributed training with multiple GPUs')
+    parser.add_argument(
+        '--num-gpus', type=int, default=2,
+        help='number of GPUs to use for distributed training')
+    parser.add_argument(
+        '--master-port', type=str, default='12355',
+        help='port for distributed communication')
+
     # env hyper-parameters
     parser.add_argument(
         '--slice-train-start', type=int, default=0,

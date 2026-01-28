@@ -17,7 +17,7 @@ class TealActor(nn.Module):
 
     def __init__(
             self, teal_env, num_layer, model_dir, model_save, device,
-            std=1, log_std_min=-10.0, log_std_max=10.0):
+            std=1, log_std_min=-10.0, log_std_max=10.0, rank=0):
         """Initialize teal actor.
 
         Args:
@@ -29,6 +29,7 @@ class TealActor(nn.Module):
             std: std value, -1 if apply neuro networks for std
             log_std_min: lower bound for log std
             log_std_max: upper bound for log std
+            rank: process rank for distributed training
         """
 
         super(TealActor, self).__init__()
@@ -37,6 +38,7 @@ class TealActor(nn.Module):
         self.env = teal_env
         self.num_path = self.env.num_path
         self.num_path_node = self.env.num_path_node
+        self.rank = rank
 
         # init FlowGNN
         self.device = device
@@ -73,22 +75,25 @@ class TealActor(nn.Module):
         """Load from model fname."""
 
         if os.path.exists(self.model_fname):
-            print_(f'Loading Teal model from {self.model_fname}')
+            if self.rank == 0:
+                print_(f'Loading Teal model from {self.model_fname}')
             if self.device.type == 'cpu':
                 self.load_state_dict(
                     torch.load(
                         self.model_fname, map_location=torch.device('cpu')))
             else:
-                self.load_state_dict(torch.load(self.model_fname))
+                self.load_state_dict(
+                    torch.load(self.model_fname, map_location=self.device))
         else:
-            print_(f'Creating model {self.model_fname}')
+            if self.rank == 0:
+                print_(f'Creating model {self.model_fname}')
             # weight initialization for neural networks
             self.apply(weight_initialization)
 
     def save_model(self):
         """Save from model fname."""
 
-        if self.model_save:
+        if self.model_save and self.rank == 0:
             print_(f'Saving Teal model from {self.model_fname}')
             torch.save(self.state_dict(), self.model_fname)
 
